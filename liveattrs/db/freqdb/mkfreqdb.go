@@ -46,7 +46,7 @@ import (
 const (
 	reportEachNthItem        = 10000
 	procChunkSize            = 5000
-	sqlInsertBatchSize       = 100
+	sqlInsertBatchSize       = 1000
 	duplicateRowErrNo        = 1062
 	NonWordCSCNC2020Tag      = "X@-------------"
 	maxNonOptimizedNgramsLen = 1500000
@@ -206,65 +206,37 @@ func (nfg *NgramFreqGenerator) createTables() error {
 			word_id varchar(40) NOT NULL,
 			value TEXT,
 			value_lc TEXT GENERATED ALWAYS AS (LOWER(value)) STORED,
-			PRIMARY KEY (id),
-			FOREIGN KEY (word_id) REFERENCES %s_word(id)
+			PRIMARY KEY (id)
 		) COLLATE utf8mb4_bin %s`,
-		nfg.groupedName, nfg.groupedName, dataDirSQL)); err != nil {
+		nfg.groupedName, dataDirSQL)); err != nil {
 		return fmt.Errorf(errMsgTpl, err)
 	}
+	return nil
+}
 
-	if _, err := db.Exec(fmt.Sprintf(
-		`CREATE index %s_term_search_value_idx ON %s_term_search(value)`,
-		nfg.groupedName, nfg.groupedName,
-	)); err != nil {
-		return fmt.Errorf(errMsgTpl, err)
+// createIndexes creates indexes (and the foreign key) of the _word and _term_search
+// tables. For performance reasons, this should be called once the tables are filled
+// with data.
+func (nfg *NgramFreqGenerator) createIndexes() error {
+	stmts := []string{
+		"CREATE INDEX %[1]s_term_search_value_idx ON %[1]s_term_search(value)",
+		"CREATE INDEX %[1]s_term_search_value_lc_idx ON %[1]s_term_search(value_lc)",
+		util.Ternary(
+			nfg.useTablePartitioning, // in this case, foreign keys are off as is the default index
+			"CREATE INDEX %[1]s_term_search_word_id_idx ON %[1]s_term_search(word_id)",
+			"ALTER TABLE %[1]s_term_search ADD FOREIGN KEY (word_id) REFERENCES %[1]s_word(id)",
+		),
+		"CREATE INDEX %[1]s_word_pos_idx ON %[1]s_word(pos)",
+		"CREATE INDEX %[1]s_word_tag_key_idx ON %[1]s_word(tag_key)",
+		"CREATE INDEX %[1]s_word_sim_freqs_score_idx ON %[1]s_word(sim_freqs_score, ngram)",
+		"CREATE INDEX %[1]s_word_lemma_idx ON %[1]s_word(lemma)",
+		"CREATE INDEX %[1]s_word_sublemma_idx ON %[1]s_word(sublemma)",
 	}
-	if _, err := db.Exec(fmt.Sprintf(
-		`CREATE index %s_term_search_value_lc_idx ON %s_term_search(value_lc)`,
-		nfg.groupedName, nfg.groupedName,
-	)); err != nil {
-		return fmt.Errorf(errMsgTpl, err)
-	}
-	if nfg.useTablePartitioning { // in this case, foreign keys are off as is the default index
-		if _, err := db.Exec(fmt.Sprintf(
-			`create index %s_term_search_word_id_idx ON %s_term_search(word_id)`,
-			nfg.groupedName, nfg.groupedName,
-		)); err != nil {
-			return fmt.Errorf(errMsgTpl, err)
+	for _, stmt := range stmts {
+		if _, err := nfg.db.DB().Exec(fmt.Sprintf(stmt, nfg.groupedName)); err != nil {
+			return fmt.Errorf("failed to create indexes: %w", err)
 		}
 	}
-
-	if _, err := db.Exec(fmt.Sprintf(
-		`CREATE index %s_word_pos_idx ON %s_word(pos)`,
-		nfg.groupedName, nfg.groupedName,
-	)); err != nil {
-		return fmt.Errorf(errMsgTpl, err)
-	}
-	if _, err := db.Exec(fmt.Sprintf(
-		`create index %s_word_tag_key_idx on %s_word(tag_key)`,
-		nfg.groupedName, nfg.groupedName,
-	)); err != nil {
-		return fmt.Errorf(errMsgTpl, err)
-	}
-	if _, err := db.Exec(fmt.Sprintf(
-		`create index %s_word_sim_freqs_score_idx on %s_word(sim_freqs_score, ngram)`,
-		nfg.groupedName, nfg.groupedName,
-	)); err != nil {
-		return fmt.Errorf(errMsgTpl, err)
-	}
-	if _, err := db.Exec(fmt.Sprintf(
-		`create index %s_word_lemma_idx on %s_word(lemma)`,
-		nfg.groupedName, nfg.groupedName,
-	)); err != nil {
-		return fmt.Errorf(errMsgTpl, err)
-	}
-	if _, err := db.Exec(fmt.Sprintf(
-		`create index %s_word_sublemma_idx on %s_word(sublemma)`,
-		nfg.groupedName, nfg.groupedName,
-	)); err != nil {
-		return fmt.Errorf(errMsgTpl, err)
-	}
-
 	return nil
 }
 
@@ -518,6 +490,13 @@ func (nfg *NgramFreqGenerator) preloadCols(
 	baseStatus.CurrAction = fmt.Sprintf("sorting ngram list of size %d", len(ngrams))
 	statusCh <- baseStatus
 	nfg.determineSimFreqsScore(ngrams)
+	// inserting in the primary key order is much faster
+	slices.SortFunc(
+		ngrams,
+		func(a, b *ngRecord) int {
+			return strings.Compare(a.hashId, b.hashId)
+		},
+	)
 	return ngrams
 }
 
@@ -733,6 +712,14 @@ func (nfg *NgramFreqGenerator) generateSync(
 	numNgrams, ok := nfg.run(ctx, statusChan)
 	if !ok {
 		return
+	}
+	// in the append mode, indexes already exist
+	if !nfg.appendExisting {
+		if err := nfg.createIndexes(); err != nil {
+			status.Error = err
+			statusChan <- status
+			return
+		}
 	}
 	// with tag keys, lemma stats are required to search lemmas with similar frequency
 	if numNgrams > maxNonOptimizedNgramsLen || nfg.tagKeyConf != nil {
