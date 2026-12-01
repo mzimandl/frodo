@@ -54,18 +54,24 @@ const (
 	tagGenderMasc = "Y"
 )
 
-// corpusRef identifies the searched corpus, dataset size is loaded once per request
+// corpusRef identifies the searched corpus, dataset size is loaded once per request,
+// CQLCorpora are corpora (including the searched one) to create CQL queries for
 type corpusRef struct {
 	ID          string
 	DatasetSize int
+	CQLCorpora  []corpusFeatures
 }
 
-func (actions *Actions) loadCorpusRef(corpusId string) (corpusRef, error) {
+func (actions *Actions) loadCorpusRef(ctx context.Context, corpusId string) (corpusRef, error) {
 	datasetSize, err := actions.dictActions.GetDatasetSize(corpusId)
 	if err != nil {
 		return corpusRef{}, err
 	}
-	return corpusRef{ID: corpusId, DatasetSize: int(datasetSize)}, nil
+	corpora, err := actions.loadCQLCorpora(ctx, corpusId)
+	if err != nil {
+		return corpusRef{}, err
+	}
+	return corpusRef{ID: corpusId, DatasetSize: int(datasetSize), CQLCorpora: corpora}, nil
 }
 
 func entryID(origin string, idx int) string {
@@ -283,14 +289,22 @@ func (actions *Actions) searchCorpusOnlyEntries(ctx context.Context, corpus corp
 		if len(entry.Sublemmas) == 0 {
 			continue
 		}
-		result = append(result, newCorpusOnlyVariant(corpus, entry, len(result)))
+		variant, err := actions.newCorpusOnlyVariant(ctx, corpus, entry, len(result))
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, variant)
 	}
 	return result, nil
 }
 
 // newCorpusOnlyVariant turns corpus entry (with a single sublemma) into a variant
 // that has no lexicon counterpart
-func newCorpusOnlyVariant(corpus corpusRef, entry dictionary.Lemma, idx int) dictionary.Lemma {
+func (actions *Actions) newCorpusOnlyVariant(ctx context.Context, corpus corpusRef, entry dictionary.Lemma, idx int) (dictionary.Lemma, error) {
+	cql, err := actions.createCQL(ctx, corpus.CQLCorpora, corpusEntryQuery(entry))
+	if err != nil {
+		return dictionary.Lemma{}, err
+	}
 	entry.ID = entryID(entryOriginCorpus, idx)
 	key := corpusLexKey(entry.Sublemmas[0].Value, entry)
 	entry.ExtraData = LexExtraData{
@@ -302,8 +316,9 @@ func newCorpusOnlyVariant(corpus corpusRef, entry dictionary.Lemma, idx int) dic
 			Sources:       map[Source][]LexID{SourceCorpus: {{Key: key}}},
 			Group:         corpusOnlyGroup,
 		},
+		CQL: cql,
 	}
-	return entry
+	return entry, nil
 }
 
 // splitBySublemma expands corpus entries to have one entry per sublemma,

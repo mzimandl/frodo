@@ -21,4 +21,8 @@ import "frodo/ujc/lex"
 type Conf struct {
 	BoundDict      string       `json:"boundDict"`
 	SourcePriority []lex.Source `json:"sourcePriority"`
+
+	// CQLCorpora are additional corpora (besides the searched one)
+	// to create CQL queries for in lex dictionary search
+	CQLCorpora []string `json:"cqlCorpora"`
 }

@@ -1,0 +1,352 @@
+// Copyright 2026 Martin Zimandl <martin.zimandl@gmail.com>
+// Copyright 2026 Institute of the Czech National Corpus,
+// Faculty of Arts, Charles University
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package lex
+
+import (
+	"context"
+	"fmt"
+	"frodo/corpus"
+	"frodo/dictionary"
+	"slices"
+	"strings"
+
+	"github.com/czcorpus/cnc-gokit/util"
+	"github.com/rs/zerolog/log"
+)
+
+const (
+	// posUndistinguished are PoS values searched in corpus without distinction
+	posUndistinguished = "DTIJC"
+
+	// posUninflectedNA are corpus PoS values of uninflected nouns and adjectives
+	posUninflectedNA = "NAF"
+
+	// posPredicative are PoS values of predicatives (e.g. "bílo", "dusno")
+	posPredicative = "DN"
+
+	// reflexiveMeetRange is a token range of reflexive particle around the verb
+	reflexiveMeetRange = 10
+
+	sentenceStruct = "s"
+)
+
+// predicativeEndings are word endings of predicatives
+var predicativeEndings = []string{"o", "e", "ě"}
+
+// corpusFeatures describes corpus properties affecting created CQL
+type corpusFeatures struct {
+	ID      string
+	HasDict bool
+	Attrs   []string
+	Structs []string
+}
+
+func (cf corpusFeatures) hasAttrs(attrs ...string) bool {
+	for _, attr := range attrs {
+		if !slices.Contains(cf.Attrs, attr) {
+			return false
+		}
+	}
+	return true
+}
+
+// cqlToken describes a single token of the query
+type cqlToken struct {
+	Lemma    string
+	Sublemma string
+	// Pos contains all PoS values the token can have (e.g. "DT")
+	Pos    string
+	Gender string
+	// Word is set for uninflected words, they are searched by form
+	Word string
+}
+
+// cqlQuery describes the whole query, Reflexive is set for reflexive verbs
+// with a single token of the verb
+type cqlQuery struct {
+	Tokens    []cqlToken
+	Reflexive string
+}
+
+func (actions *Actions) loadCorpusFeatures(ctx context.Context, corpusId string) (corpusFeatures, error) {
+	if v, ok := actions.corpusFeatures.Load(corpusId); ok {
+		return v.(corpusFeatures), nil
+	}
+	regPath := actions.corpConf.GetFirstValidRegistry(corpusId, corpus.CorpusVariantPrimary.SubDir())
+	if regPath == "" {
+		return corpusFeatures{}, fmt.Errorf("registry of %s not found", corpusId)
+	}
+	reg, err := corpus.GetRegistry(regPath)
+	if err != nil {
+		return corpusFeatures{}, err
+	}
+	hasDict, err := CorpusDictExists(ctx, actions.db.DB(), corpusId)
+	if err != nil {
+		return corpusFeatures{}, err
+	}
+	features := corpusFeatures{ID: corpusId, HasDict: hasDict}
+	for _, attr := range reg.PosAttrs {
+		features.Attrs = append(features.Attrs, attr.Name)
+	}
+	for _, s := range reg.Structures {
+		features.Structs = append(features.Structs, s.Name)
+	}
+	actions.corpusFeatures.Store(corpusId, features)
+	return features, nil
+}
+
+// loadCQLCorpora loads features of the searched corpus and the configured
+// additional corpora, corpora which cannot be loaded are skipped
+func (actions *Actions) loadCQLCorpora(ctx context.Context, corpusId string) ([]corpusFeatures, error) {
+	result := make([]corpusFeatures, 0, len(actions.cqlCorpora)+1)
+	for _, id := range append([]string{corpusId}, actions.cqlCorpora...) {
+		if id == "" || slices.ContainsFunc(result, func(v corpusFeatures) bool { return v.ID == id }) {
+			continue
+		}
+		if err := ValidateCorpusName(id); err != nil {
+			return nil, err
+		}
+		features, err := actions.loadCorpusFeatures(ctx, id)
+		if err != nil {
+			log.Warn().Err(err).Str("corpusId", id).Msg("failed to load corpus features, skipping CQL")
+			continue
+		}
+		result = append(result, features)
+	}
+	return result, nil
+}
+
+// mergePos adds PoS values of `other` missing in `pos`
+func mergePos(pos, other string) string {
+	for _, v := range other {
+		if !strings.ContainsRune(pos, v) {
+			pos += string(v)
+		}
+	}
+	return pos
+}
+
+func isPredicative(key LexKey) bool {
+	isCandidate := key.Pos == PosAdv || key.Pos == PosNoun && key.Uninflected == UninflectedTrue
+	return isCandidate && slices.ContainsFunc(predicativeEndings, func(v string) bool {
+		return strings.HasSuffix(key.Lemma, v)
+	})
+}
+
+// corpusPosSet returns all PoS values the lex item can have in corpus
+func corpusPosSet(key LexKey) string {
+	pos := key.Pos
+	switch {
+	case key.Pos != "" && strings.Contains(PosDTIJCR, key.Pos):
+		pos = mergePos(posUndistinguished, key.Pos)
+	case key.Uninflected == UninflectedTrue && (key.Pos == PosNoun || key.Pos == PosAdj):
+		pos = posUninflectedNA
+	}
+	if isPredicative(key) {
+		pos = mergePos(pos, posPredicative)
+	}
+	return pos
+}
+
+// fieldAt returns i-th field or the default value if missing
+func fieldAt(fields []string, i int, def string) string {
+	if i < len(fields) {
+		return fields[i]
+	}
+	return def
+}
+
+// lexItemQuery creates query description of the lex item,
+// multi-word items use the lemmatized term
+func lexItemQuery(item LexItem, lemmatized LemmatizedTerm) cqlQuery {
+	words := strings.Fields(item.Key.Lemma)
+	if len(words) == 1 {
+		return cqlQuery{Tokens: []cqlToken{{
+			Lemma:    item.Key.Lemma,
+			Sublemma: item.Key.Lemma,
+			Pos:      corpusPosSet(item.Key),
+			Gender:   util.Ternary(item.Key.Pos == PosNoun, corpusSpecifier(item.Key), ""),
+			Word:     util.Ternary(item.Key.Uninflected == UninflectedTrue, item.Key.Lemma, ""),
+		}}}
+	}
+
+	lemmas := strings.Fields(lemmatized.Lemma)
+	sublemmas := strings.Fields(lemmatized.Sublemma)
+	if item.Key.Pos == PosVerb && len(words) == 2 && slices.Contains(reflexiveParticles, words[1]) {
+		return cqlQuery{
+			Tokens:    []cqlToken{{Lemma: fieldAt(lemmas, 0, words[0]), Sublemma: fieldAt(sublemmas, 0, words[0]), Pos: PosVerb}},
+			Reflexive: words[1],
+		}
+	}
+
+	tokens := make([]cqlToken, len(words))
+	for i, word := range words {
+		tokens[i] = cqlToken{
+			Lemma:    fieldAt(lemmas, i, word),
+			Sublemma: fieldAt(sublemmas, i, word),
+			Word:     util.Ternary(item.Key.Uninflected == UninflectedTrue, word, ""),
+		}
+	}
+	return cqlQuery{Tokens: tokens}
+}
+
+// corpusEntryQuery creates query description of the corpus entry
+// (with a single sublemma) which has no lexicon counterpart
+func corpusEntryQuery(entry dictionary.Lemma) cqlQuery {
+	lemmas := strings.Fields(entry.Lemma)
+	sublemmas := strings.Fields(entry.Sublemmas[0].Value)
+	pos := strings.Fields(entry.PoS)
+	tokens := make([]cqlToken, len(lemmas))
+	for i, lemma := range lemmas {
+		tokens[i] = cqlToken{
+			Lemma:    lemma,
+			Sublemma: fieldAt(sublemmas, i, lemma),
+			Pos:      fieldAt(pos, i, ""),
+		}
+	}
+	if len(tokens) == 1 {
+		tokens[0].Gender = tagKeyToSpecifier(entry)
+	}
+	return cqlQuery{Tokens: tokens}
+}
+
+// resolveToken narrows token PoS values to those available
+// in the corpus dictionary, multi-word tokens are not resolved
+func (actions *Actions) resolveToken(ctx context.Context, corpus corpusFeatures, token cqlToken) (cqlToken, error) {
+	if !corpus.HasDict || token.Pos == "" {
+		return token, nil
+	}
+	ans, err := dictionary.Search(
+		ctx,
+		actions.db,
+		corpus.ID,
+		dictionary.SearchWithSublemma(token.Sublemma),
+		dictionary.SearchWithPoS(token.Pos),
+	)
+	if err != nil {
+		return token, fmt.Errorf("failed to resolve CQL token: %w", err)
+	}
+	if len(ans) == 0 {
+		return token, nil
+	}
+	var pos string
+	for _, entry := range ans {
+		pos = mergePos(pos, entry.PoS)
+	}
+	// keep the PoS order of the original token
+	token.Pos = strings.Map(func(r rune) rune {
+		return util.Ternary(strings.ContainsRune(pos, r), r, -1)
+	}, token.Pos)
+	token.Lemma = ans[0].Lemma
+	return token, nil
+}
+
+func escapeCQL(v string) string {
+	return strings.ReplaceAll(v, `"`, `\"`)
+}
+
+func tagPattern(pos, gender string) string {
+	posPart := util.Ternary(len(pos) > 1, "["+pos+"]", pos)
+	if pos != PosNoun || gender == "" {
+		return posPart + ".*"
+	}
+	return posPart + "." + util.Ternary(gender == tagGenderMasc, "[MI]", gender) + ".*"
+}
+
+// tokenCQL creates query of a single token, sublemma is used if the corpus supports it
+func tokenCQL(corpus corpusFeatures, token cqlToken) string {
+	expr := make([]string, 0, 3)
+	if token.Word != "" {
+		expr = append(expr, fmt.Sprintf(`word=="%s"`, escapeCQL(token.Word)))
+	} else {
+		expr = append(expr, fmt.Sprintf(`lemma=="%s"`, escapeCQL(token.Lemma)))
+		if corpus.hasAttrs("sublemma") {
+			expr = append(expr, fmt.Sprintf(`sublemma=="%s"`, escapeCQL(token.Sublemma)))
+		}
+	}
+	if token.Pos != "" && corpus.hasAttrs("tag") {
+		expr = append(expr, fmt.Sprintf(`tag="%s"`, tagPattern(token.Pos, token.Gender)))
+	}
+	return "[" + strings.Join(expr, " & ") + "]"
+}
+
+// reflexiveCQL creates query of the reflexive verb, the particle may be anywhere
+// in the sentence, corpus attributes decide how the query looks like
+func reflexiveCQL(corpus corpusFeatures, verb cqlToken, particle string) string {
+	verbQuery := tokenCQL(corpus, verb)
+	if corpus.hasAttrs("verbform") {
+		return fmt.Sprintf(
+			`%s & verbform=".+_%[2]ss?|.+_%[2]ss?_.+"]`,
+			strings.TrimSuffix(verbQuery, "]"),
+			particle,
+		)
+	}
+
+	var particleQuery string
+	withSublemma := corpus.hasAttrs("sublemma")
+	parentAttr := util.Ternary(withSublemma, "p_sublemma", "p_lemma")
+	if corpus.hasAttrs("sword", "afun", parentAttr) {
+		particleQuery = fmt.Sprintf(
+			`[sword=="%s" & afun="Aux." & %s=="%s"]`,
+			particle,
+			parentAttr,
+			escapeCQL(util.Ternary(withSublemma, verb.Sublemma, verb.Lemma)),
+		)
+	} else {
+		particleQuery = fmt.Sprintf(`[word=="%s" & tag="P7.*"]`, particle)
+	}
+	query := fmt.Sprintf(
+		"(meet %s %s -%d %d)",
+		verbQuery,
+		particleQuery,
+		reflexiveMeetRange,
+		reflexiveMeetRange,
+	)
+	if slices.Contains(corpus.Structs, sentenceStruct) {
+		query += fmt.Sprintf(" within <%s/>", sentenceStruct)
+	}
+	return query
+}
+
+func queryCQL(corpus corpusFeatures, query cqlQuery) string {
+	if query.Reflexive != "" {
+		return reflexiveCQL(corpus, query.Tokens[0], query.Reflexive)
+	}
+	var ans strings.Builder
+	for _, token := range query.Tokens {
+		ans.WriteString(tokenCQL(corpus, token))
+	}
+	return ans.String()
+}
+
+// createCQL creates CQL query for each of the corpora,
+// single-token queries are resolved with each corpus dictionary
+func (actions *Actions) createCQL(ctx context.Context, corpora []corpusFeatures, query cqlQuery) (map[string]string, error) {
+	result := make(map[string]string, len(corpora))
+	for _, corpus := range corpora {
+		corpusQuery := query
+		if len(query.Tokens) == 1 {
+			token, err := actions.resolveToken(ctx, corpus, query.Tokens[0])
+			if err != nil {
+				return nil, err
+			}
+			corpusQuery.Tokens = []cqlToken{token}
+		}
+		result[corpus.ID] = queryCQL(corpus, corpusQuery)
+	}
+	return result, nil
+}

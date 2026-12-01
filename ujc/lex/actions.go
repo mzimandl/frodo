@@ -18,10 +18,12 @@ package lex
 
 import (
 	"errors"
+	"frodo/corpus"
 	"frodo/db/mysql"
 	"frodo/dictionary"
 	dictActions "frodo/dictionary/actions"
 	"net/http"
+	"sync"
 
 	"github.com/czcorpus/cnc-gokit/uniresp"
 	"github.com/gin-gonic/gin"
@@ -33,14 +35,20 @@ type LexDictResponse struct {
 }
 
 type LexExtraData struct {
-	CorpusId string  `json:"corpusId"`
-	Variant  LexItem `json:"variant"`
+	CorpusId string            `json:"corpusId"`
+	Variant  LexItem           `json:"variant"`
+	CQL      map[string]string `json:"cql,omitempty"`
 }
 
 type Actions struct {
 	db             *mysql.Adapter
 	dictActions    *dictActions.Actions
+	corpConf       *corpus.CorporaSetup
 	sourcePriority []Source
+	cqlCorpora     []string
+
+	// corpusFeatures caches corpusFeatures by corpus ID
+	corpusFeatures sync.Map
 }
 
 // SearchWord godoc
@@ -85,10 +93,18 @@ func (actions *Actions) Sample(ctx *gin.Context) {
 	uniresp.WriteJSONResponse(ctx.Writer, words)
 }
 
-func NewActions(db *mysql.Adapter, dictActions *dictActions.Actions, sourcePriority []Source) *Actions {
+func NewActions(
+	db *mysql.Adapter,
+	dictActions *dictActions.Actions,
+	corpConf *corpus.CorporaSetup,
+	sourcePriority []Source,
+	cqlCorpora []string,
+) *Actions {
 	return &Actions{
 		db:             db,
 		dictActions:    dictActions,
+		corpConf:       corpConf,
 		sourcePriority: sourcePriority,
+		cqlCorpora:     cqlCorpora,
 	}
 }

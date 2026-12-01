@@ -42,7 +42,7 @@ func (actions *Actions) search(ctx context.Context, corpusId, searchTerm string)
 	}
 	if len(candidates) == 0 {
 		// term is not in lexicon, return just corpus entries
-		corpus, err := actions.loadCorpusRef(corpusId)
+		corpus, err := actions.loadCorpusRef(ctx, corpusId)
 		if err != nil {
 			return LexDictResponse{}, err
 		}
@@ -69,7 +69,7 @@ func (actions *Actions) search(ctx context.Context, corpusId, searchTerm string)
 		return LexDictResponse{Matches: []dictionary.Lemma{}, Suggestions: suggestions}, nil
 	}
 
-	corpus, err := actions.loadCorpusRef(corpusId)
+	corpus, err := actions.loadCorpusRef(ctx, corpusId)
 	if err != nil {
 		return LexDictResponse{}, err
 	}
@@ -216,9 +216,14 @@ func (actions *Actions) matchCorpusEntries(
 		}
 		entry.ID = entryID(entry.ID, i)
 		ensureSearchedForm(entry, usedCandidate.Sublemma, searchTerm, lemmatized.Sublemma)
+		cql, err := actions.createCQL(ctx, corpus.CQLCorpora, lexItemQuery(item, lemmatized))
+		if err != nil {
+			return nil, err
+		}
 		entry.ExtraData = LexExtraData{
 			CorpusId: corpus.ID,
 			Variant:  item,
+			CQL:      cql,
 		}
 		variants = append(variants, *entry)
 	}
@@ -274,7 +279,11 @@ func (actions *Actions) addCorpusSublemmaVariants(ctx context.Context, corpus co
 			}
 
 			// add candidate as new variant
-			result = append(result, newCorpusOnlyVariant(corpus, candidate, len(result)))
+			variant, err := actions.newCorpusOnlyVariant(ctx, corpus, candidate, len(result))
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, variant)
 		}
 	}
 	return result, nil
